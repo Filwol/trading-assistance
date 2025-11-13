@@ -1,0 +1,328 @@
+import os
+import json
+import time
+from datetime import datetime, timezone, time as dtime
+from flask import Flask, request, jsonify
+import openai
+import pandas as pd
+import numpy as np
+import requests
+from dotenv import load_dotenv
+
+# load .env locally if present
+load_dotenv()
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")   # optional
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")       # optional
+ALLOWED_SYMBOLS = {"BTCUSDT", "ETHUSDT"}
+
+# Sessions in UTC
+LONDON_START = dtime(7, 0)
+LONDON_END = dtime(11, 30)
+NY_START = dtime(13, 30)
+NY_END = dtime(17, 0)
+
+openai.api_key = OPENAI_API_KEY
+
+app = Flask(__name__)
+
+def in_trading_session(now_utc=None):
+    if now_utc is None:
+        now_utc = datetime.now(timezone.utc).time()
+    return (LONDON_START <= now_utc <= LONDON_END) or (NY_START <= now_utc <= NY_END)
+
+# Utility indicator functions (pandas)
+def ema(series, span):
+    return series.ewm(span=span, adjust=False).mean()
+
+def atr(df, n=14):
+    # df must have 'high','low','close'
+    high = df['high']
+    low = df['low']
+    close = df['close']
+    prev_close = close.shift(1)
+    tr = pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
+    return tr.rolling(n).mean()
+
+def vwap(df):
+    # intraday VWAP, df must have volume, typical price
+    tp = (df['high'] + df['low'] + df['close']) / 3
+    return (tp * df['volume']).cumsum() / df['volume'].cumsum()
+
+def compute_indicators(candles): 
+    # candles: list of {o,h,l,c,vol,ts} most recent last
+    df = pd.DataFrame(candles)
+    df = df.rename(columns={'o':'open','h':'high','l':'low','c':'close','vol':'volume','ts':'timestamp'})
+    # ensure numeric
+    for col in ['open','high','low','close','volume']:
+        df[col] = pd.to_numeric(df[col], errors='coerce')
+    df = df.dropna().reset_index(drop=True)
+    if df.empty or len(df) < 5:
+        return None
+    df['ema9'] = ema(df['close'], 9)
+    df['ema21'] = ema(df['close'], 21)
+    df['ema50'] = ema(df['close'], 50)
+    df['atr14'] = atr(df, 14)
+    df['vwap'] = vwap(df)
+    return df
+
+def simple_orderbook_imbalance(orderbook):
+    # orderbook: {'best_bid': price, 'best_ask': price, 'bid_size': x, 'ask_size': y}
+    try:
+        bid = float(orderbook.get('bid_size',0))
+        ask = float(orderbook.get('ask_size',0))
+        if (bid + ask) == 0:
+            return 0
+        return (bid - ask) / (bid + ask)  # >0 -> bid heavy, <0 -> ask heavy
+    except:
+        return 0
+
+def check_whale_alerts(whale_list):
+    # whale_list: list of dicts with {'type':'deposit'/'withdraw','amount':..., 'to_exchange':True/False}
+    deposits = 0
+    for w in (whale_list or []):
+        if w.get('to_exchange') or w.get('type') == 'deposit':
+            deposits += 1
+    return deposits  # number of suspicious deposits
+
+def build_prompt_context(symbol, timeframe, df_1m, df_5m, orderbook=None, whale_alerts=None, news_flag=False):
+    # pick last rows/statistics
+    last1m = df_1m.iloc[-1].to_dict()
+    last5m = df_5m.iloc[-1].to_dict() if df_5m is not None else {}
+    # Basic context for model
+    context = {
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "last1m": {k: float(v) if np.isfinite(v) else None for k,v in last1m.items()},
+        "last5m": {k: float(v) if np.isfinite(v) else None for k,v in last5m.items()},
+        "ema9_1m": float(df_1m['ema9'].iloc[-1]),
+        "ema21_1m": float(df_1m['ema21'].iloc[-1]),
+        "ema50_5m": float(df_5m['ema50'].iloc[-1]) if df_5m is not None and 'ema50' in df_5m.columns else None,
+        "vwap_1m": float(df_1m['vwap'].iloc[-1]),
+        "atr14_1m": float(df_1m['atr14'].iloc[-1]) if 'atr14' in df_1m.columns else None,
+        "orderbook_imbalance": simple_orderbook_imbalance(orderbook) if orderbook else None,
+        "recent_whale_deposits": check_whale_alerts(whale_alerts),
+        "news_flag": bool(news_flag),
+    }
+    return context
+
+def determine_confluence(df_5m, df_1m, orderbook_imbalance, whale_deposits):
+    # returns list of confirmations and confidence
+    confirmations = []
+    # Trend on 5m: EMA alignment
+    try:
+        ema9_5m = df_5m['ema9'].iloc[-1]
+        ema21_5m = df_5m['ema21'].iloc[-1]
+        ema50_5m = df_5m['ema50'].iloc[-1] if 'ema50' in df_5m.columns else None
+        if ema9_5m > ema21_5m and (ema50_5m is None or ema21_5m > ema50_5m):
+            confirmations.append("5m_trend_bull")
+        elif ema9_5m < ema21_5m and (ema50_5m is None or ema21_5m < ema50_5m):
+            confirmations.append("5m_trend_bear")
+    except:
+        pass
+    # Price vs VWAP
+    try:
+        if df_1m['close'].iloc[-1] > df_1m['vwap'].iloc[-1]:
+            confirmations.append("price_above_vwap")
+        else:
+            confirmations.append("price_below_vwap")
+    except:
+        pass
+    # EMA alignment on 1m
+    try:
+        if df_1m['ema9'].iloc[-1] > df_1m['ema21'].iloc[-1]:
+            confirmations.append("1m_bull_ema_align")
+        else:
+            confirmations.append("1m_bear_ema_align")
+    except:
+        pass
+    # Volume spike: last vol > 1.7 * avg(last 10)
+    try:
+        last_vol = df_1m['volume'].iloc[-1]
+        avg_vol = df_1m['volume'].iloc[-11:-1].mean() if len(df_1m) > 11 else df_1m['volume'].mean()
+        if avg_vol > 0 and last_vol > 1.7 * avg_vol:
+            confirmations.append("volume_spike")
+    except:
+        pass
+    # Orderbook imbalance
+    try:
+        if orderbook_imbalance is not None:
+            if orderbook_imbalance > 0.2:
+                confirmations.append("bid_imbalance")
+            elif orderbook_imbalance < -0.2:
+                confirmations.append("ask_imbalance")
+    except:
+        pass
+    # Whale deposits: if many deposits, add negative confirmation
+    if whale_deposits and whale_deposits >= 1:
+        confirmations.append("recent_whale_deposits")
+    return confirmations
+
+def construct_model_prompt(context, confirmations):
+    # We'll provide context + the deterministic confirmations and ask OpenAI to produce JSON
+    system = (
+        "Jesteś profesjonalnym day-traderem ICT/TJR. Generuj dokładne, krótkoterminowe sygnały dla instrumentów BTCUSDT lub ETHUSDT. "
+        "Preferuj wejścia z confluencją techniczną (order block / EMA / VWAP / volume). "
+        "Zwróć wynik w JSON z kluczami: type, entry, alt_entry, sl, sl_pct, tps(list of price, pct_of_pos, rr), size_pct_of_portfolio, rationale(list), confidence(low/medium/high), win_prob (0-1), checks(list)."
+    )
+    user = {
+        "context": context,
+        "confirmations": confirmations,
+        "notes": "Użyj ATR dla SL (atr14 * 1.2) i minimalnego całkowitego RR ~1.8. Jeśli confluence < 2 -> confidence low."
+    }
+    return system, json.dumps(user, ensure_ascii=False)
+
+def call_openai(system_msg, user_msg):
+    # call ChatCompletion
+    try:
+        resp = openai.ChatCompletion.create(
+            model="gpt-4o",    # change model if desired
+            messages=[
+                {"role":"system","content":system_msg},
+                {"role":"user","content":user_msg}
+            ],
+            temperature=0.0,
+            max_tokens=600
+        )
+        return resp.choices[0].message['content']
+    except Exception as e:
+        return {"error": str(e)}
+
+def send_telegram(text):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return False, "telegram_not_configured"
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode":"Markdown"}
+    try:
+        r = requests.post(url, json=payload, timeout=5)
+        return r.ok, r.text
+    except Exception as e:
+        return False, str(e)
+
+@app.route("/webhook", methods=["POST"])
+def webhook():
+    """
+    Expected payload (example):
+    {
+      "symbol":"BTCUSDT",
+      "timeframe":"1m",
+      "candles_1m": [{ "o":..., "h":..., "l":..., "c":..., "vol":..., "ts":... }, ...],
+      "candles_5m": [ ... ]  OPTIONAL but recommended
+      "orderbook": {"best_bid":..., "best_ask":..., "bid_size":..., "ask_size":...} OPTIONAL
+      "whale_alerts": [ {"type":"deposit","amount":...,"to_exchange":true}, ... ] OPTIONAL
+      "news_flag": false  OPTIONAL
+    }
+    """
+    try:
+        payload = request.json
+    except:
+        return jsonify({"error":"invalid json"}), 400
+
+    if not payload:
+        return jsonify({"error":"empty payload"}), 400
+
+    symbol = payload.get("symbol")
+    if symbol not in ALLOWED_SYMBOLS:
+        return jsonify({"error": f"symbol not allowed. allowed: {ALLOWED_SYMBOLS}"}), 400
+
+    # Respect session times
+    now_utc = datetime.now(timezone.utc).time()
+    if not in_trading_session(now_utc):
+        return jsonify({"status":"off_session", "message":"Signals only generated during London or NY sessions (UTC)"}), 200
+
+    candles_1m = payload.get("candles_1m")
+    candles_5m = payload.get("candles_5m")
+    orderbook = payload.get("orderbook")
+    whale_alerts = payload.get("whale_alerts", [])
+    news_flag = payload.get("news_flag", False)
+
+    # Validate candles format
+    if not candles_1m or len(candles_1m) < 8:
+        return jsonify({"error":"need at least 8 1m candles in candles_1m"}), 400
+
+    df_1m = compute_indicators(candles_1m)
+    df_5m = compute_indicators(candles_5m) if candles_5m else None
+
+    if df_1m is None:
+        return jsonify({"error":"insufficient/invalid candle data for indicators"}), 400
+
+    context = build_prompt_context(symbol, payload.get("timeframe","1m"), df_1m, df_5m if df_5m is not None else df_1m.iloc[::5,:], orderbook, whale_alerts, news_flag)
+    confirmations = determine_confluence(df_5m if df_5m is not None else df_1m.iloc[::5,:], df_1m, context.get("orderbook_imbalance"), context.get("recent_whale_deposits"))
+
+    # Determine confidence heuristically before calling model
+    positive_signals = 0
+    negative_signals = 0
+    for c in confirmations:
+        if c in ["5m_trend_bull","price_above_vwap","1m_bull_ema_align","volume_spike","bid_imbalance"]:
+            positive_signals += 1
+        if c in ["5m_trend_bear","price_below_vwap","1m_bear_ema_align","ask_imbalance","recent_whale_deposits"]:
+            negative_signals += 1
+
+    confluence_count = len(confirmations)
+    # if too little confluence, don't call model for dangerous signals; return low-confidence suggestion
+    system_msg, user_msg = construct_model_prompt(context, confirmations)
+
+    model_output = call_openai(system_msg, user_msg)
+    try:
+        # If model returns plain text JSON, attempt parse; else return raw
+        parsed = None
+        try:
+            parsed = json.loads(model_output)
+        except:
+            # try extracting json substring
+            start = model_output.find("{")
+            end = model_output.rfind("}")
+            if start != -1 and end != -1:
+                parsed = json.loads(model_output[start:end+1])
+        # attach our deterministic metadata
+        meta = {
+            "confirmations": confirmations,
+            "confluence_count": confluence_count,
+            "positive_signals": positive_signals,
+            "negative_signals": negative_signals,
+            "generated_at_utc": datetime.now(timezone.utc).isoformat()
+        }
+        result = {
+            "model_output_raw": model_output,
+            "model_output_json": parsed,
+            "meta": meta,
+            "context": context
+        }
+    except Exception as e:
+        result = {"error_parse_model": str(e), "model_raw": model_output, "confirmations": confirmations}
+
+    # If confidence low (confluence < 2 or whale deposits present), mark low and send minimal alert
+    send_text = None
+    confidence_override = None
+    if confluence_count >= 3 and positive_signals > negative_signals and context.get("recent_whale_deposits",0)==0 and not news_flag:
+        confidence_override = "high"
+    elif confluence_count >= 2 and positive_signals >= negative_signals:
+        confidence_override = "medium"
+    else:
+        confidence_override = "low"
+
+    # Prepare Telegram message if configured
+    try:
+        final_message = f"*Signal {symbol}* — Confidence: {confidence_override}\n"
+        final_message += f"Confirmations: {', '.join(confirmations)}\n"
+        if isinstance(result.get("model_output_json"), dict):
+            mo = result["model_output_json"]
+            final_message += f"Type: {mo.get('type')}\nEntry: {mo.get('entry')}\nSL: {mo.get('sl')}\nTPs: {mo.get('tps')}\nRR info: {mo.get('rationale')}\n"
+            final_message += f"WinProb: {mo.get('win_prob')}\n"
+        else:
+            final_message += "Model output not JSON-parsed; see raw.\n"
+        final_message += f"\n_meta: {json.dumps(result['meta'])}"
+    except Exception as e:
+        final_message = f"Signal generated. Error composing message: {str(e)}"
+
+    if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
+        ok, resp = send_telegram(final_message)
+        result['telegram_sent'] = ok
+        result['telegram_resp'] = resp
+
+    return jsonify(result), 200
+
+if __name__ == "__main__":
+    # For local dev
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)))
